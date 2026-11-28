@@ -182,6 +182,191 @@ class TestSerializer:
         for signer in unsigners:
             assert signer.digest_method == hashlib.sha256
 
+    def test_loads_with_source_latest(self, serializer: Serializer, value: Any):
+        signed = serializer.dumps(value)
+        payload, source = serializer.loads_with_source(signed)
+
+        assert payload == value
+        assert source.key_index == 0
+        assert source.signer_index is None
+        assert source.is_latest
+        assert serializer.loads(signed) == payload
+
+    def test_loads_with_source_old_key(self, serializer_factory, value: Any):
+        old = serializer_factory(secret_key="old-key")
+        serializer = serializer_factory(secret_key=["old-key", "new-key"])
+        signed = old.dumps(value)
+
+        payload, source = serializer.loads_with_source(signed)
+
+        assert payload == value
+        assert source.key_index == 0
+        assert source.signer_index is None
+        assert not source.is_latest
+        assert serializer.loads(signed) == payload
+
+    def test_loads_with_source_newest_key_is_latest(
+        self, serializer_factory, value: Any
+    ):
+        serializer = serializer_factory(secret_key=["old-key", "new-key"])
+        signed = serializer_factory(secret_key="new-key").dumps(value)
+
+        _, source = serializer.loads_with_source(signed)
+        assert source.key_index == 1
+        assert source.is_latest
+
+    def test_loads_with_source_fallback_signer(self, serializer_factory, value: Any):
+        signed = serializer_factory(
+            signer_kwargs={"digest_method": hashlib.sha256}
+        ).dumps(value)
+        serializer = serializer_factory(
+            fallback_signers=[{"digest_method": hashlib.sha256}]
+        )
+
+        payload, source = serializer.loads_with_source(signed)
+
+        assert payload == value
+        assert source.key_index == 0
+        assert source.signer_index == 0
+        assert not source.is_latest
+        assert serializer.loads(signed) == payload
+
+    def test_loads_with_source_bad_signature(self, serializer: Serializer, value: Any):
+        with pytest.raises(BadSignature):
+            serializer.loads_with_source(serializer.dumps(value)[:-1])
+
+    def test_loads_with_source_bad_payload(self, serializer: Serializer, value: Any):
+        signed = serializer.dumps(value)
+        payload = signed.rsplit(coerce_str(signed, "."), 1)[0]  # type: ignore
+        bad = serializer.make_signer().sign(payload[:-1])
+
+        with pytest.raises(BadPayload):
+            serializer.loads_with_source(bad)
+
+    def test_reissue_latest(self, serializer: Serializer, value: Any):
+        signed = serializer.dumps(value)
+        assert serializer.reissue(signed) == signed
+        assert serializer.loads(serializer.reissue(signed)) == value
+
+    def test_reissue_old_key(self, serializer_factory, value: Any):
+        old = serializer_factory(secret_key="old-key")
+        serializer = serializer_factory(secret_key=["old-key", "new-key"])
+        signed = old.dumps(value)
+
+        reissued = serializer.reissue(signed)
+
+        assert reissued != signed
+        assert serializer.loads(reissued) == value
+        _, source = serializer.loads_with_source(reissued)
+        assert source.key_index == 1
+        assert source.is_latest
+
+    def test_reissue_fallback_signer(self, serializer_factory, value: Any):
+        signed = serializer_factory(
+            signer_kwargs={"digest_method": hashlib.sha256}
+        ).dumps(value)
+        serializer = serializer_factory(
+            fallback_signers=[{"digest_method": hashlib.sha256}]
+        )
+
+        reissued = serializer.reissue(signed)
+
+        assert reissued != signed
+        assert serializer.loads(reissued) == value
+        _, source = serializer.loads_with_source(reissued)
+        assert source.signer_index is None
+        assert source.is_latest
+
+    def test_reissue_bad_signature(self, serializer: Serializer, value: Any):
+        with pytest.raises(BadSignature):
+            serializer.reissue(serializer.dumps(value)[:-1])
+
+    def test_reissue_bad_payload(self, serializer: Serializer, value: Any):
+        signed = serializer.dumps(value)
+        payload = signed.rsplit(coerce_str(signed, "."), 1)[0]  # type: ignore
+        bad = serializer.make_signer().sign(payload[:-1])
+
+        with pytest.raises(BadPayload):
+            serializer.reissue(bad)
+
+    def test_reissue_preserves_salt(self, serializer_factory, value: Any):
+        old = serializer_factory(secret_key="old-key", salt="other")
+        serializer = serializer_factory(secret_key=["old-key", "new-key"], salt="other")
+        signed = old.dumps(value)
+
+        reissued = serializer.reissue(signed)
+
+        assert serializer.loads(reissued) == value
+
+        with pytest.raises(BadSignature):
+            serializer.loads(reissued, salt="itsdangerous")
+
+    def test_source_and_reissue_agree(self, serializer_factory, value: Any):
+        old = serializer_factory(secret_key="old-key")
+        serializer = serializer_factory(secret_key=["old-key", "new-key"])
+        signed = old.dumps(value)
+
+        payload, source = serializer.loads_with_source(signed)
+        assert not source.is_latest
+        assert serializer.loads(signed) == payload
+        assert serializer.reissue(signed) != signed
+
+        reissued = serializer.reissue(signed)
+        _, reissued_source = serializer.loads_with_source(reissued)
+        assert reissued_source.is_latest
+        assert serializer.reissue(reissued) == reissued
+
+    def test_reissue_custom_sign_method(self, serializer_factory, value: Any):
+        base_signer = serializer_factory().signer
+        calls: list[bytes] = []
+
+        class CustomSigner(base_signer):  # type: ignore[misc, valid-type]
+            def sign(self, signed_value: str | bytes) -> bytes:
+                calls.append(bytes(signed_value))
+                return super().sign(signed_value)
+
+        old = serializer_factory(secret_key="old-key", signer=CustomSigner)
+        serializer = serializer_factory(
+            secret_key=["old-key", "new-key"], signer=CustomSigner
+        )
+        signed = old.dumps(value)
+        calls.clear()
+
+        reissued = serializer.reissue(signed)
+
+        # The override was called with the unsigned payload, so a signer
+        # subclass that customizes signing is still used for reissuing.
+        assert calls == [serializer.dump_payload(value)]
+        assert serializer.loads(reissued) == value
+
+    def test_source_newest_matching_key_wins(self, serializer_factory, value: Any):
+        # The same key is listed twice, so either one verifies. The
+        # newest (last) index is reported.
+        serializer = serializer_factory(secret_key=["same-key", "same-key"])
+        signed = serializer_factory(secret_key="same-key").dumps(value)
+
+        _, source = serializer.loads_with_source(signed)
+
+        assert source.key_index == 1
+        assert source.is_latest
+        assert serializer.reissue(signed) == signed
+
+    def test_primary_signer_wins_over_fallback(self, serializer_factory, value: Any):
+        # Both the primary signer and the fallback signer can verify this
+        # token. The primary signer is tried first, matching loads.
+        serializer = serializer_factory(
+            fallback_signers=[{"digest_method": _lazy_sha1}]
+        )
+        signed = serializer_factory().dumps(value)
+
+        payload, source = serializer.loads_with_source(signed)
+
+        assert payload == value
+        assert source.signer_index is None
+        assert source.is_latest
+        assert serializer.loads(signed) == payload
+        assert serializer.reissue(signed) == signed
+
 
 def test_digests():
     factory = partial(Serializer, secret_key="dev key", salt="dev salt")

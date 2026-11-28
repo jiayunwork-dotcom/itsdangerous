@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import collections.abc as cabc
+import copy
 import time
 import typing as t
 from datetime import datetime
@@ -16,6 +17,7 @@ from .exc import BadTimeSignature
 from .exc import SignatureExpired
 from .serializer import _TSerialized
 from .serializer import Serializer
+from .serializer import SignatureSource
 from .signer import Signer
 
 
@@ -49,6 +51,21 @@ class TimestampSigner(Signer):
         sep = want_bytes(self.sep)
         value = value + sep + timestamp
         return value + sep + self.get_signature(value)
+
+    def _sign_with_timestamp(self, value: str | bytes, timestamp: int) -> bytes:
+        """Like :meth:`sign`, but use the given integer timestamp
+        instead of the current time.
+
+        This is used when reissuing a signature so that its original
+        timestamp is preserved. The (possibly overridden) :meth:`sign`
+        method is still called, and :meth:`get_timestamp` is shadowed on
+        a copy of the signer for the duration of the call, even if a
+        subclass overrides it. Using a copy keeps concurrent reissues
+        from seeing each other's timestamp.
+        """
+        signer = copy.copy(self)
+        signer.__dict__["get_timestamp"] = lambda: timestamp
+        return signer.sign(value)
 
     # Ignore overlapping signatures check, return_timestamp is the only
     # parameter that affects the return type.
@@ -84,6 +101,23 @@ class TimestampSigner(Signer):
         .. versionchanged:: 2.0
             The timestamp is returned as a timezone-aware ``datetime``
             in UTC rather than a naive ``datetime`` assumed to be UTC.
+        """
+        value, ts_int = self._unsign_with_timestamp(signed_value, max_age=max_age)
+
+        if return_timestamp:
+            return value, self.timestamp_to_datetime(ts_int)
+
+        return value
+
+    def _unsign_with_timestamp(
+        self, signed_value: str | bytes, max_age: int | None = None
+    ) -> tuple[bytes, int]:
+        """Works like :meth:`unsign`, but returns the timestamp as the
+        integer from the signature instead of a ``datetime``.
+
+        This is used internally to reissue a signature without changing
+        its timestamp, and by :class:`TimedSerializer` to know when a
+        token was signed.
         """
         try:
             result = super().unsign(signed_value)
@@ -152,10 +186,7 @@ class TimestampSigner(Signer):
                     date_signed=self.timestamp_to_datetime(ts_int),
                 )
 
-        if return_timestamp:
-            return value, self.timestamp_to_datetime(ts_int)
-
-        return value
+        return value, ts_int
 
     def validate(self, signed_value: str | bytes, max_age: int | None = None) -> bool:
         """Only validates the given signed value. Returns ``True`` if
@@ -218,6 +249,135 @@ class TimedSerializer(Serializer[_TSerialized]):
                 last_exception = err
 
         raise t.cast(BadSignature, last_exception)
+
+    def loads_with_source(  # type: ignore[override]
+        self,
+        s: str | bytes,
+        max_age: int | None = None,
+        return_timestamp: bool = False,
+        salt: str | bytes | None = None,
+    ) -> tuple[t.Any, SignatureSource]:
+        """Like :meth:`loads`, but returns a ``(payload, source)`` tuple
+        describing which secret key and signer verified the token.
+
+        The arguments are the same as :meth:`loads`. The first item is
+        what :meth:`loads` would return: just the payload, or
+        ``(payload, timestamp)`` if ``return_timestamp`` is ``True``.
+        The second item is always the source.
+
+        .. versionadded:: 2.3
+        """
+        payload, source, timestamp, raw, _ = self._loads_timed(
+            s, max_age=max_age, salt=salt
+        )
+        del raw
+
+        if return_timestamp:
+            return (payload, timestamp), source
+
+        return payload, source
+
+    def reissue(  # type: ignore[override]
+        self,
+        token: str | bytes,
+        max_age: int | None = None,
+        salt: str | bytes | None = None,
+    ) -> _TSerialized:
+        """Re-sign a token with the newest key if it was signed by an
+        older key or by a fallback signer, keeping the original signing
+        timestamp.
+
+        If ``max_age`` is given, it is validated against the original
+        timestamp before reissuing. Expired tokens and tokens signed in
+        the future raise :exc:`.SignatureExpired`. Reissuing never
+        extends the lifetime of a token, since the timestamp is kept.
+
+        If the token was already signed by the primary signer with the
+        newest key, it is returned unchanged. See
+        :meth:`Serializer.reissue` for the general behavior.
+
+        .. versionadded:: 2.3
+        """
+        payload, source, timestamp, raw, signer = self._loads_timed(
+            token, max_age=max_age, salt=salt, return_timestamp_int=True
+        )
+        del payload
+        timestamp = t.cast(int, timestamp)
+
+        # A token signed in the future is never valid, with or without
+        # max_age. Reissuing cannot make it valid, so reject it the same
+        # way an expired token is rejected.
+        age = signer.get_timestamp() - timestamp
+
+        if age < 0:
+            raise SignatureExpired(
+                f"Signature age {age} < 0 seconds",
+                payload=raw,
+                date_signed=signer.timestamp_to_datetime(timestamp),
+            )
+
+        if source.is_latest:
+            return token  # type: ignore[return-value]
+
+        return self._sign_timestamped(raw, timestamp, salt)
+
+    def _loads_timed(
+        self,
+        s: str | bytes,
+        max_age: int | None = None,
+        salt: str | bytes | None = None,
+        return_timestamp_int: bool = False,
+    ) -> tuple[t.Any, SignatureSource, datetime | int, bytes, TimestampSigner]:
+        """Shared implementation for :meth:`loads_with_source` and
+        :meth:`reissue`.
+
+        Returns the payload, its source, the timestamp, the raw unsigned
+        payload, and the signer that verified it. The timestamp is an
+        aware ``datetime``, or the integer from the token if
+        ``return_timestamp_int`` is ``True``.
+        """
+
+        def unsign(signer: TimestampSigner, value: bytes) -> t.Any:
+            if return_timestamp_int:
+                # Keep the exact integer timestamp so reissuing puts the
+                # same value back into the token, even if a subclass
+                # customized how timestamps are converted to datetimes.
+                return signer._unsign_with_timestamp(value, max_age=max_age)
+
+            # Use the public method so that subclasses that override it
+            # behave the same as they do for loads.
+            return signer.unsign(value, max_age=max_age, return_timestamp=True)
+
+        def verify_key(signer: TimestampSigner, value: bytes) -> t.Any:
+            # Only verify the signature, ignoring time based validation,
+            # so that finding the key can't raise SignatureExpired.
+            return signer.unsign(value)
+
+        unsigned, source, signer = self._unsign_with_source(
+            s, salt=salt, unsign=unsign, verify_key=verify_key, raise_expired=True
+        )
+        raw, timestamp = t.cast("tuple[bytes, datetime | int]", unsigned)
+        payload = self.load_payload(raw)
+        timestamp_signer = t.cast(TimestampSigner, signer)
+
+        return payload, source, timestamp, raw, timestamp_signer
+
+    def _sign_timestamped(
+        self,
+        payload: bytes,
+        timestamp: int,
+        salt: str | bytes | None = None,
+    ) -> _TSerialized:
+        """Sign an already serialized payload with the newest key,
+        keeping the given integer timestamp.
+        """
+        signer = t.cast(TimestampSigner, self.make_signer(salt))
+        rv = signer._sign_with_timestamp(payload, timestamp)
+
+        if self.is_text_serializer:
+            return rv.decode("utf-8")  # type: ignore[return-value]
+
+        return rv  # type: ignore[return-value]
 
     def loads_unsafe(  # type: ignore[override]
         self,

@@ -21,6 +21,28 @@ than a given age.
       ...
     itsdangerous.exc.SignatureExpired: Signature age 15 > 5 seconds
 
+Reissuing
+---------
+
+:class:`TimedSerializer` also provides :meth:`~TimedSerializer.reissue`.
+It works like :meth:`Serializer.reissue <itsdangerous.serializer.Serializer.reissue>`,
+except that the original signing timestamp is kept. Since the timestamp
+is unchanged, reissuing never extends how long a token is valid for.
+
+.. code-block:: python
+
+    s = TimedSerializer(["old-key", "new-key"])
+    new_token = s.reissue(old_token)
+    s.loads(new_token, max_age=60)
+
+If the token is already signed by the primary signer with the newest
+key, it is returned unchanged. Pass ``max_age`` to reject tokens that
+are already expired before reissuing. Expired tokens and tokens with a
+timestamp in the future raise :exc:`.SignatureExpired` either way.
+
+``loads_with_source`` is also available and returns the same source
+information as on the regular serializer.
+
 .. autoclass:: TimestampSigner
     :members:
 

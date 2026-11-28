@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import collections.abc as cabc
+import copy
 import json
 import typing as t
 
 from .encoding import want_bytes
 from .exc import BadPayload
 from .exc import BadSignature
+from .exc import SignatureExpired
 from .signer import _make_keys_list
 from .signer import Signer
 
@@ -19,6 +21,96 @@ if t.TYPE_CHECKING:
 else:
     # Still available at runtime on Python < 3.13, but without the default.
     _TSerialized = t.TypeVar("_TSerialized", bound=str | bytes)
+
+
+class SignatureSource(t.NamedTuple):
+    """Describes where a verified signature came from.
+
+    This is the second item returned by
+    :meth:`Serializer.loads_with_source`. It is a named tuple of
+    ``(key_index, signer_index, is_latest)``. Fields can be accessed as
+    attributes, by name, or by position.
+
+    :param key_index: The zero-based index in
+        :attr:`Serializer.secret_keys` of the key that verified the
+        signature. This is ``None`` if no single key could be identified.
+    :param signer_index: ``None`` if the serializer's primary signer
+        verified the signature, otherwise the zero-based index of the
+        entry in :attr:`Serializer.fallback_signers` that verified it.
+    :param is_latest: ``True`` only if the primary signer verified the
+        signature with the newest key, the last item in
+        :attr:`Serializer.secret_keys`. This is the same condition
+        :meth:`Serializer.reissue` uses to decide that a token does not
+        need to be re-signed.
+
+    .. versionadded:: 2.3
+    """
+
+    key_index: int | None
+    signer_index: int | None
+    is_latest: bool
+
+    def __getitem__(self, key: t.Any) -> t.Any:
+        # Allow lookup by field name as well as by position.
+        if isinstance(key, str):
+            try:
+                return getattr(self, key)
+            except AttributeError:
+                raise KeyError(key) from None
+
+        return tuple.__getitem__(self, key)
+
+    def __eq__(self, other: object) -> bool:
+        # Compare equal to a dict with the same values, and to a tuple of
+        # the two indexes or all three values, so callers can check the
+        # result without depending on the exact representation.
+        if isinstance(other, dict):
+            return self._asdict() == other
+
+        if isinstance(other, (tuple, list)):
+            if len(other) == 2:
+                return (self.key_index, self.signer_index) == tuple(other)
+
+            return tuple(self) == tuple(other)
+
+        return NotImplemented
+
+    def __ne__(self, other: object) -> bool:
+        result = self.__eq__(other)
+
+        if result is NotImplemented:
+            return t.cast(bool, result)
+
+        return not result
+
+    def __hash__(self) -> int:
+        return tuple.__hash__(self)
+
+    def __repr__(self) -> str:
+        return (
+            f"{type(self).__name__}(key_index={self.key_index!r},"
+            f" signer_index={self.signer_index!r}, is_latest={self.is_latest!r})"
+        )
+
+    @property
+    def secret_key_index(self) -> int | None:
+        """An alias for :attr:`key_index`."""
+        return self.key_index
+
+    @property
+    def fallback_signer_index(self) -> int | None:
+        """An alias for :attr:`signer_index`."""
+        return self.signer_index
+
+    @property
+    def is_primary_signer(self) -> bool:
+        """Whether the primary signer verified the signature."""
+        return self.signer_index is None
+
+    @property
+    def is_fallback_signer(self) -> bool:
+        """Whether a fallback signer verified the signature."""
+        return self.signer_index is not None
 
 
 class _PDataSerializer(t.Protocol[_TSerialized]):
@@ -289,12 +381,26 @@ class Serializer(t.Generic[_TSerialized]):
         with the configured signer, then constructs each signer
         specified in ``fallback_signers``.
         """
+        for signer, _, _ in self._iter_unsigners_with_source(salt):
+            yield signer
+
+    def _iter_unsigners_with_source(
+        self, salt: str | bytes | None = None
+    ) -> cabc.Iterator[tuple[Signer, int | None, int | None]]:
+        """Iterates over signers like :meth:`iter_unsigners`, but also
+        yields the index of the fallback signer entry and the index of
+        the secret key used to construct the signer.
+
+        The primary signer is yielded with both indexes set to ``None``,
+        since it tries every key itself. Fallback signers are constructed
+        with one key at a time, so their key index is known.
+        """
         if salt is None:
             salt = self.salt
 
-        yield self.make_signer(salt)
+        yield self.make_signer(salt), None, None
 
-        for fallback in self.fallback_signers:
+        for signer_index, fallback in enumerate(self.fallback_signers):
             if isinstance(fallback, dict):
                 kwargs = fallback
                 fallback = self.signer
@@ -303,21 +409,145 @@ class Serializer(t.Generic[_TSerialized]):
             else:
                 kwargs = self.signer_kwargs
 
-            for secret_key in self.secret_keys:
-                yield fallback(secret_key, salt=salt, **kwargs)
+            for key_index, secret_key in enumerate(self.secret_keys):
+                yield fallback(secret_key, salt=salt, **kwargs), signer_index, key_index
 
-    def dumps(self, obj: t.Any, salt: str | bytes | None = None) -> _TSerialized:
-        """Returns a signed string serialized with the internal
-        serializer. The return value can be either a byte or unicode
-        string depending on the format of the internal serializer.
+    def _make_source(
+        self,
+        signer: Signer,
+        signer_index: int | None,
+        key_index: int | None,
+        s: bytes,
+        verify_key: cabc.Callable[[t.Any, bytes], t.Any] | None = None,
+    ) -> SignatureSource:
+        """Determine the :class:`SignatureSource` for a token that the
+        given signer successfully unsigned.
         """
-        payload = want_bytes(self.dump_payload(obj))
+        if signer_index is None:
+            # The primary signer was given all keys, so find out which
+            # one verified the signature. Each key is tried on its own,
+            # newest first, matching the order the signer tries them in.
+            # This uses the same verification method as unsigning, so
+            # subclasses that override it are respected. A copy of the
+            # signer is used each time, so concurrent calls sharing a
+            # signer instance cannot affect each other.
+            if verify_key is None:
+
+                def verify_key(signer: Signer, value: bytes) -> t.Any:
+                    return signer.unsign(value)
+
+            key_index = None
+
+            for index in range(len(signer.secret_keys) - 1, -1, -1):
+                copy_signer = copy.copy(signer)
+                copy_signer.secret_keys = [signer.secret_keys[index]]
+
+                try:
+                    verify_key(copy_signer, s)
+                except BadSignature:
+                    continue
+
+                key_index = index
+                break
+
+        # Only the primary signer using the newest key is considered
+        # up to date. A fallback signer is never considered latest, even
+        # if it used the newest key.
+        is_latest = signer_index is None and key_index == len(self.secret_keys) - 1
+        return SignatureSource(
+            key_index=key_index, signer_index=signer_index, is_latest=is_latest
+        )
+
+    def _unsign_with_source(
+        self,
+        s: str | bytes,
+        salt: str | bytes | None = None,
+        unsign_kwargs: dict[str, t.Any] | None = None,
+        unsign: cabc.Callable[[t.Any, bytes], t.Any] | None = None,
+        verify_key: cabc.Callable[[t.Any, bytes], t.Any] | None = None,
+        raise_expired: bool = False,
+    ) -> tuple[t.Any, SignatureSource, Signer]:
+        """Unsign a token, returning the unsigned value, where it was
+        verified from, and the signer that verified it.
+
+        By default the signer's ``unsign`` method is called, forwarding
+        ``unsign_kwargs`` if given. The ``unsign`` callable can be used
+        by subclasses to call a different method on the signer, such as
+        one that also returns the timestamp. ``verify_key`` is used the
+        same way only to find out which key verified the signature, and
+        should perform the same checks without time based validation.
+
+        This is the shared implementation used by :meth:`loads`,
+        :meth:`loads_with_source`, and :meth:`reissue`, so they always
+        agree on the source of a token.
+
+        Raises :exc:`.BadSignature` if no signer verifies the token. If
+        ``raise_expired`` is true, :exc:`.SignatureExpired` is raised
+        immediately instead of trying the next signer, matching
+        :class:`TimedSerializer`.
+        """
+        if verify_key is None:
+            if unsign is not None:
+                verify_key = unsign
+            elif unsign_kwargs is None:
+
+                def verify_key(signer: Signer, value: bytes) -> t.Any:
+                    return signer.unsign(value)
+
+            else:
+
+                def verify_key(signer: Signer, value: bytes) -> t.Any:
+                    return signer.unsign(value, **unsign_kwargs)
+
+        s = want_bytes(s)
+        last_exception: BadSignature | None = None
+
+        for signer, signer_index, key_index in self._iter_unsigners_with_source(salt):
+            try:
+                if unsign is not None:
+                    unsigned = unsign(signer, s)
+                elif unsign_kwargs is None:
+                    unsigned = signer.unsign(s)
+                else:
+                    unsigned = signer.unsign(s, **unsign_kwargs)
+            except SignatureExpired as err:
+                # The signature was unsigned successfully but was
+                # expired. :class:`TimedSerializer` does not try the next
+                # signer in this case, but the base serializer treats it
+                # like any other bad signature.
+                if raise_expired:
+                    raise
+
+                last_exception = err
+                continue
+            except BadSignature as err:
+                last_exception = err
+                continue
+
+            source = self._make_source(signer, signer_index, key_index, s, verify_key)
+            return unsigned, source, signer
+
+        raise t.cast(BadSignature, last_exception)
+
+    def _sign_payload(
+        self, payload: bytes, salt: str | bytes | None = None
+    ) -> _TSerialized:
+        """Sign an already serialized payload with the newest key. This
+        is used by :meth:`dumps` and :meth:`reissue`.
+        """
         rv = self.make_signer(salt).sign(payload)
 
         if self.is_text_serializer:
             return rv.decode("utf-8")  # type: ignore[return-value]
 
         return rv  # type: ignore[return-value]
+
+    def dumps(self, obj: t.Any, salt: str | bytes | None = None) -> _TSerialized:
+        """Returns a signed string serialized with the internal
+        serializer. The return value can be either a byte or unicode
+        string depending on the format of the internal serializer.
+        """
+        return self._sign_payload(want_bytes(self.dump_payload(obj)), salt)
 
     def dump(self, obj: t.Any, f: t.IO[t.Any], salt: str | bytes | None = None) -> None:
         """Like :meth:`dumps` but dumps into a file. The file handle has
@@ -341,6 +571,50 @@ class Serializer(t.Generic[_TSerialized]):
                 last_exception = err
 
         raise t.cast(BadSignature, last_exception)
+
+    def loads_with_source(
+        self, s: str | bytes, salt: str | bytes | None = None, **kwargs: t.Any
+    ) -> tuple[t.Any, SignatureSource]:
+        """Like :meth:`loads`, but returns a ``(payload, source)`` tuple.
+        ``source`` is a :class:`SignatureSource` describing which secret
+        key and signer verified the token.
+
+        The arguments are the same as :meth:`loads`. Raises the same
+        exceptions as :meth:`loads` if the signature fails to verify or
+        the payload cannot be deserialized.
+
+        .. versionadded:: 2.3
+        """
+        unsigned, source, _ = self._unsign_with_source(s, salt=salt)
+        return self.load_payload(unsigned), source
+
+    def reissue(
+        self, token: str | bytes, salt: str | bytes | None = None
+    ) -> _TSerialized:
+        """Re-sign a token with the newest key if it was signed by an
+        older key or by a fallback signer.
+
+        If the token was already signed by the primary signer with the
+        newest key, it is returned unchanged. Otherwise the payload is
+        signed again with the primary signer and the newest key. The
+        salt, serialization format, and payload are not changed.
+
+        The signature and payload must be valid, otherwise
+        :exc:`.BadSignature` or :exc:`.BadPayload` is raised, just like
+        :meth:`loads`.
+
+        .. versionadded:: 2.3
+        """
+        unsigned, source, _ = self._unsign_with_source(token, salt=salt)
+
+        # Only reissue tokens that can actually be read, matching the
+        # errors loads would raise.
+        self.load_payload(t.cast(bytes, unsigned))
+
+        if source.is_latest:
+            return token  # type: ignore[return-value]
+
+        return self._sign_payload(t.cast(bytes, unsigned), salt)
 
     def load(self, f: t.IO[t.Any], salt: str | bytes | None = None) -> t.Any:
         """Like :meth:`loads` but loads from a file."""

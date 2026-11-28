@@ -104,9 +104,48 @@ unsign using either SHA-512 or SHA-1:
     )
 
 
+Key Rotation
+------------
+
+A list of keys can be passed as ``secret_key``, oldest to newest. New
+signatures use the newest (last) key, while any listed key can verify an
+existing signature. To find out which generation of key signed a token,
+use :meth:`~Serializer.loads_with_source`. It takes the same arguments
+as :meth:`~Serializer.loads` and returns ``(payload, source)``.
+
+.. code-block:: python
+
+    s = Serializer(["old-key", "new-key"])
+    payload, source = s.loads_with_source(token)
+
+    source.key_index      # index in secret_keys, 0 is the oldest
+    source.signer_index   # None for the primary signer
+    source.is_latest      # True only for primary + newest key
+
+``is_latest`` is only true when the primary signer verified the token
+with the newest key. If a token can be verified by more than one key or
+signer, the newest matching key is reported, and the primary signer is
+tried before fallback signers, matching the order ``loads`` uses.
+
+To replace a token that is not up to date, use
+:meth:`~Serializer.reissue`. It signs the same payload with the primary
+signer and the newest key, keeping the salt and serialization format.
+A token that is already up to date is returned unchanged.
+
+.. code-block:: python
+
+    new_token = s.reissue(token)
+    s.loads(new_token) == payload
+
+Once no tokens report an old ``key_index``, the old key can be removed
+from the list. See :doc:`/timed` for how reissuing works with timestamps.
+
 
 API
 ---
 
 .. autoclass:: Serializer
+    :members:
+
+.. autoclass:: SignatureSource
     :members:

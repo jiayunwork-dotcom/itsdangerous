@@ -5,6 +5,15 @@ Unreleased
 
 -   Drop support for Python 3.8 and 3.9.
 -   Remove previously deprecated code.
+-   Add ``loads_with_source`` to ``Serializer``, ``TimedSerializer``, and the
+    URL-safe versions. It returns the payload and a ``SignatureSource`` that
+    records the index of the secret key that verified the token and which
+    primary or fallback signer was used. Only the primary signer using the
+    newest key reports ``is_latest``.
+-   Add ``reissue`` to the same classes. Tokens not signed by the primary
+    signer with the newest key are signed again with it. Timed tokens keep
+    their original timestamp, and expired or future-dated tokens raise
+    ``SignatureExpired``.
 
 
 Version 2.2.0
