@@ -5,6 +5,7 @@ import copy
 import json
 import typing as t
 
+from .budget import DecodeBudget
 from .encoding import want_bytes
 from .exc import BadPayload
 from .exc import BadSignature
@@ -162,6 +163,15 @@ class Serializer(t.Generic[_TSerialized]):
         of ``signer_kwargs``, a ``Signer`` class, or a tuple of
         ``(signer, signer_kwargs)``. Defaults to
         :attr:`default_fallback_signers`.
+    :param decode_budget: An optional shared
+        :class:`~itsdangerous.budget.DecodeBudget` used to bound the size
+        of payloads passed to ``serializer.loads`` and the total bytes
+        decoded concurrently. When ``None`` (the default), payloads are
+        decoded without a budget. The same budget object can be shared
+        between multiple serializer instances.
+
+    .. versionchanged:: 2.3
+        Added the ``decode_budget`` parameter.
 
     .. versionchanged:: 2.0
         Added support for key rotation by passing a list to
@@ -209,6 +219,7 @@ class Serializer(t.Generic[_TSerialized]):
             dict[str, t.Any] | tuple[type[Signer], dict[str, t.Any]] | type[Signer]
         ]
         | None = None,
+        decode_budget: DecodeBudget | None = None,
     ): ...
 
     # Serializer[bytes] with a bytes data serializer positional argument.
@@ -225,6 +236,7 @@ class Serializer(t.Generic[_TSerialized]):
             dict[str, t.Any] | tuple[type[Signer], dict[str, t.Any]] | type[Signer]
         ]
         | None = None,
+        decode_budget: DecodeBudget | None = None,
     ): ...
 
     # Serializer[bytes] with a bytes data serializer keyword argument.
@@ -242,6 +254,7 @@ class Serializer(t.Generic[_TSerialized]):
             dict[str, t.Any] | tuple[type[Signer], dict[str, t.Any]] | type[Signer]
         ]
         | None = None,
+        decode_budget: DecodeBudget | None = None,
     ): ...
 
     # Fall back with a positional argument. If the strict signature of
@@ -260,6 +273,7 @@ class Serializer(t.Generic[_TSerialized]):
             dict[str, t.Any] | tuple[type[Signer], dict[str, t.Any]] | type[Signer]
         ]
         | None = None,
+        decode_budget: DecodeBudget | None = None,
     ): ...
 
     # Fall back with a keyword argument.
@@ -277,6 +291,7 @@ class Serializer(t.Generic[_TSerialized]):
             dict[str, t.Any] | tuple[type[Signer], dict[str, t.Any]] | type[Signer]
         ]
         | None = None,
+        decode_budget: DecodeBudget | None = None,
     ): ...
 
     def __init__(
@@ -291,6 +306,7 @@ class Serializer(t.Generic[_TSerialized]):
             dict[str, t.Any] | tuple[type[Signer], dict[str, t.Any]] | type[Signer]
         ]
         | None = None,
+        decode_budget: DecodeBudget | None = None,
     ):
         #: The list of secret keys to try for verifying signatures, from
         #: oldest to newest. The newest (last) key is used for signing.
@@ -325,6 +341,16 @@ class Serializer(t.Generic[_TSerialized]):
         ] = fallback_signers
         self.serializer_kwargs: dict[str, t.Any] = serializer_kwargs or {}
 
+        if decode_budget is not None and not isinstance(decode_budget, DecodeBudget):
+            raise ValueError(
+                "decode_budget must be a DecodeBudget instance or None, got"
+                f" {type(decode_budget).__name__!r}"
+            )
+
+        #: The shared decode budget used to bound payload sizes and
+        #: concurrent decoding, or ``None`` to disable budgeting.
+        self.decode_budget: DecodeBudget | None = decode_budget
+
     @property
     def secret_key(self) -> bytes:
         """The newest (last) entry in the :attr:`secret_keys` list. This
@@ -340,6 +366,13 @@ class Serializer(t.Generic[_TSerialized]):
         ``serializer`` parameter can be used to override the serializer
         stored on the class. The encoded ``payload`` should always be
         bytes.
+
+        If a :class:`~itsdangerous.budget.DecodeBudget` is configured, the
+        exact length of ``payload`` is reserved against it before the
+        configured data serializer's ``loads`` is called. The reservation
+        is released when this method returns or raises. A budget limit
+        exceeded raises :class:`.BadPayload` without calling the
+        serializer.
         """
         if serializer is None:
             use_serializer = self.serializer
@@ -348,17 +381,28 @@ class Serializer(t.Generic[_TSerialized]):
             use_serializer = serializer
             is_text = is_text_serializer(serializer)
 
-        try:
-            if is_text:
-                return use_serializer.loads(payload.decode("utf-8"))  # type: ignore[arg-type]
+        def _decode() -> t.Any:
+            try:
+                if is_text:
+                    return use_serializer.loads(payload.decode("utf-8"))  # type: ignore[arg-type]
 
-            return use_serializer.loads(payload)  # type: ignore[arg-type]
-        except Exception as e:
-            raise BadPayload(
-                "Could not load the payload because an exception"
-                " occurred on unserializing the data.",
-                original_error=e,
-            ) from e
+                return use_serializer.loads(payload)  # type: ignore[arg-type]
+            except Exception as e:
+                raise BadPayload(
+                    "Could not load the payload because an exception"
+                    " occurred on unserializing the data.",
+                    original_error=e,
+                ) from e
+
+        if self.decode_budget is None:
+            return _decode()
+
+        # The reservation is taken with the exact payload size, never the
+        # per-call maximum, so a small payload is not rejected while other
+        # calls hold capacity. The lock inside the budget is only held for
+        # the counter update; the decoder runs with the reservation held.
+        with self.decode_budget.acquire(len(payload)):
+            return _decode()
 
     def dump_payload(self, obj: t.Any) -> bytes:
         """Dumps the encoded object. The return value is always bytes.
@@ -653,6 +697,11 @@ class Serializer(t.Generic[_TSerialized]):
 
         try:
             return True, self.loads(s, salt=salt, **load_kwargs)
+        except BadPayload:
+            # A configured decode budget rejected the payload before the
+            # business decoder was called. Unsafe readers report any
+            # payload that cannot be decoded as a failed read.
+            return False, None
         except BadSignature as e:
             if e.payload is None:
                 return False, None

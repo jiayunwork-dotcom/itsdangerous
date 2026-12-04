@@ -14,6 +14,16 @@ Unreleased
     signer with the newest key are signed again with it. Timed tokens keep
     their original timestamp, and expired or future-dated tokens raise
     ``SignatureExpired``.
+-   Add ``DecodeBudget`` and a ``decode_budget`` parameter to
+    ``Serializer``, ``TimedSerializer``, ``URLSafeSerializer``, and
+    ``URLSafeTimedSerializer``. A shared budget bounds the exact decoded
+    payload size of each call and the total payload bytes decoded
+    concurrently across serializer instances and threads. URL-safe payloads
+    are counted after base64 decoding and decompression, and over-limit
+    compressed payloads are rejected during bounded decompression. Budget
+    limits raise ``BadPayload`` from ``loads``, ``loads_with_source``,
+    ``reissue``, and ``load``; ``loads_unsafe`` and ``load_unsafe`` return
+    ``(False, None)``.
 
 
 Version 2.2.0

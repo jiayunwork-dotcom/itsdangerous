@@ -141,6 +141,83 @@ Once no tokens report an old ``key_index``, the old key can be removed
 from the list. See :doc:`/timed` for how reissuing works with timestamps.
 
 
+.. _decode-budgets:
+
+Decode Budgets
+--------------
+
+When many signed tokens are read in parallel, each decoded payload is
+handed directly to the configured data serializer. A short URL-safe token
+can still expand into a large payload after base64 decoding and
+decompression, so a process can run out of memory while several calls
+decode at the same time.
+
+A :class:`~itsdangerous.budget.DecodeBudget` puts a shared byte limit on
+payload decoding. Create one budget and pass it as ``decode_budget`` to
+any of the four serializer classes (:class:`Serializer`,
+:class:`~itsdangerous.timed.TimedSerializer`,
+:class:`~itsdangerous.url_safe.URLSafeSerializer`, and
+:class:`~itsdangerous.url_safe.URLSafeTimedSerializer`):
+
+.. code-block:: python
+
+    from itsdangerous import DecodeBudget
+    from itsdangerous.url_safe import URLSafeSerializer
+
+    # One payload may be at most 64 KiB when expanded, and at most
+    # 256 KiB of payload bytes may be decoded at the same time.
+    budget = DecodeBudget(
+        max_payload_bytes=64 * 1024,
+        max_inflight_bytes=256 * 1024,
+    )
+    s = URLSafeSerializer("secret-key", decode_budget=budget)
+
+    payload = s.loads(token)
+
+The same budget object can be passed to multiple serializer instances,
+including instances using different keys or serializer classes. All calls
+sharing it count their in-progress payloads against
+``max_inflight_bytes`` together, even across threads.
+
+The limits are validated when the budget is created: both values must be
+positive integers (``bool`` is not accepted), and ``max_payload_bytes``
+must not be greater than ``max_inflight_bytes``. Passing
+``decode_budget=None`` or omitting the argument keeps the default
+unbounded behavior; any other type raises ``ValueError``.
+
+Bytes are counted from the decoded payload that is passed to the data
+serializer's ``loads`` method. For the plain serializers this is the
+serialized payload after the signature (and, for timed tokens, the
+timestamp) is removed. For the URL-safe serializers it is the bytes after
+URL-safe base64 decoding and, when the payload is compressed, zlib
+decompression. Signatures and timestamps are not counted. A payload whose
+size is exactly ``max_payload_bytes`` is allowed. Compressed payloads are
+decompressed in bounded chunks, so a payload larger than the per-call
+limit is rejected without first expanding it completely.
+
+The exact payload size is reserved before the custom ``serializer.loads``
+callback runs and is released when the entry point returns or raises.
+Reserving the exact size means a call is never rejected because capacity
+was over-counted as the per-call maximum; it is rejected only when the
+payload itself exceeds ``max_payload_bytes`` or the remaining
+``max_inflight_bytes`` cannot hold it. Capacity is checked without
+waiting, so a call that does not fit fails immediately while a decoder
+callback that is slow or blocked only holds its own reservation; other
+threads can still complete or receive the over-limit error. A failed call
+releases only its own reservation.
+
+When a limit is reached, the business decoder is not called. The
+:meth:`~Serializer.loads`, :meth:`~Serializer.loads_with_source`,
+:meth:`~Serializer.reissue`, and :meth:`~Serializer.load` entry points
+raise :class:`~itsdangerous.exc.BadPayload`. The unsafe readers
+:meth:`~Serializer.loads_unsafe` and :meth:`~Serializer.load_unsafe`
+instead return ``(False, None)``. Token format, signature, and timestamp
+validation are unchanged and still run before the budget is checked.
+
+Use :attr:`~itsdangerous.budget.DecodeBudget.inflight_bytes` to inspect
+the number of bytes currently reserved by in-progress decodes.
+
+
 API
 ---
 
@@ -148,4 +225,7 @@ API
     :members:
 
 .. autoclass:: SignatureSource
+    :members:
+
+.. autoclass:: DecodeBudget
     :members:
