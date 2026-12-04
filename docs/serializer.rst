@@ -141,6 +141,59 @@ Once no tokens report an old ``key_index``, the old key can be removed
 from the list. See :doc:`/timed` for how reissuing works with timestamps.
 
 
+Scoped Serializers
+------------------
+
+A serializer can be bound to an authenticated *scope*: an ``audience``
+and a ``purpose``. Use :meth:`~Serializer.scoped` to get a copy of a
+serializer that signs and reads tokens for that scope. The original
+serializer is not changed, so several scopes based on the same
+configuration can be used side by side without their tokens being
+interchangeable.
+
+.. code-block:: python
+
+    s = Serializer("secret-key")
+    web_login = s.scoped(audience=b"web", purpose=b"login")
+    api_refresh = s.scoped(audience=b"api", purpose=b"refresh")
+
+    token = web_login.dumps({"user_id": 1})
+    web_login.loads(token)  # ok
+    api_refresh.loads(token)  # BadSignature
+    s.loads(token)  # BadSignature, unscoped serializers differ too
+
+Both arguments must be ``bytes`` between 1 and 64 bytes long; anything
+else raises :exc:`ValueError`. The two parts are length-prefixed, so the
+order and boundaries matter. For example, ``scoped(b"ab", b"c")`` and
+``scoped(b"a", b"bc")`` are different scopes even though the parts
+concatenate to the same bytes.
+
+The scope is authenticated by binding it into the salt used to derive the
+signing key, so it is covered by the signature. Because of this:
+
+-   The configured :attr:`~Serializer.salt` still applies, and a ``salt``
+    passed to an individual ``dumps`` or ``loads`` call still works, but
+    it can never remove or replace the scope.
+-   A mismatch in scope, salt, or signature raises :exc:`.BadSignature`
+    before the payload is decoded.
+-   :meth:`~Serializer.loads_unsafe` and :meth:`~Serializer.load_unsafe`
+    on a scoped serializer return ``(False, None)`` in those cases instead
+    of exposing an unverified payload.
+-   Every configured primary and fallback signer must use the library's
+    :class:`.HMACAlgorithm`; otherwise :meth:`~Serializer.scoped` raises
+    :exc:`ValueError`.
+
+:meth:`~Serializer.loads_with_source` and :meth:`~Serializer.reissue`
+enforce the scope in the same way. Reissuing stays within the scope, and
+fallback signers verify the same scope as the primary signer. Timed
+serializers keep applying ``max_age``, preserve the original timestamp on
+reissue, and report a scope mismatch as :exc:`.BadSignature` before any
+expiry error.
+
+The URL-safe serializers (:doc:`/url_safe`) support scopes as well, and
+the resulting tokens remain safe to place in a URL.
+
+
 API
 ---
 
@@ -148,4 +201,7 @@ API
     :members:
 
 .. autoclass:: SignatureSource
+    :members:
+
+.. autoclass:: Scope
     :members:

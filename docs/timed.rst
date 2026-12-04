@@ -43,6 +43,11 @@ timestamp in the future raise :exc:`.SignatureExpired` either way.
 ``loads_with_source`` is also available and returns the same source
 information as on the regular serializer.
 
+:meth:`~Serializer.scoped` is supported as well. A scope mismatch is
+reported as :exc:`.BadSignature` before any expiry check, the ``max_age``
+rules still apply, and reissuing keeps both the original timestamp and
+the scope.
+
 .. autoclass:: TimestampSigner
     :members:
 

@@ -14,6 +14,17 @@ Unreleased
     signer with the newest key are signed again with it. Timed tokens keep
     their original timestamp, and expired or future-dated tokens raise
     ``SignatureExpired``.
+-   Add ``Serializer.scoped(audience, purpose)`` to all four serializer
+    classes. It returns a copy of the same concrete type bound to an
+    authenticated audience and purpose, each 1 to 64 bytes. The scope is
+    bound into the signer salt and verified by the primary and fallback
+    HMAC signers; a scope, salt, or signature mismatch raises
+    ``BadSignature`` before the payload is decoded. ``loads_unsafe`` and
+    ``load_unsafe`` return ``(False, None)`` in those cases.
+-   ``TimedSerializer.load`` and ``load_unsafe`` now forward ``salt`` and
+    ``max_age`` correctly instead of treating ``salt`` as ``max_age``.
+-   Fallback signers now use the serializer's salt (including scope
+    material) instead of the signer's default salt.
 
 
 Version 2.2.0

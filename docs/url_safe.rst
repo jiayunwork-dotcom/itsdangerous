@@ -16,6 +16,10 @@ this, ItsDangerous also provides URL safe serializers:
     s.loads("WzEsMiwzLDRd.wSPHqC0gR7VUqivlSukJ0IeTDgo")
     [1, 2, 3, 4]
 
+Both classes support :meth:`~Serializer.scoped`. Tokens signed within a
+scope remain URL safe, and can only be read by a serializer with the same
+scope.
+
 .. autoclass:: URLSafeSerializer
 
 .. autoclass:: URLSafeTimedSerializer

@@ -250,6 +250,18 @@ class TimedSerializer(Serializer[_TSerialized]):
 
         raise t.cast(BadSignature, last_exception)
 
+    def load(  # type: ignore[override]
+        self,
+        f: t.IO[t.Any],
+        max_age: int | None = None,
+        return_timestamp: bool = False,
+        salt: str | bytes | None = None,
+    ) -> t.Any:
+        """Like :meth:`loads` but loads from a file."""
+        return self.loads(
+            f.read(), max_age=max_age, return_timestamp=return_timestamp, salt=salt
+        )
+
     def loads_with_source(  # type: ignore[override]
         self,
         s: str | bytes,
@@ -386,3 +398,12 @@ class TimedSerializer(Serializer[_TSerialized]):
         salt: str | bytes | None = None,
     ) -> tuple[bool, t.Any]:
         return self._loads_unsafe_impl(s, salt, load_kwargs={"max_age": max_age})
+
+    def load_unsafe(  # type: ignore[override]
+        self,
+        f: t.IO[t.Any],
+        max_age: int | None = None,
+        salt: str | bytes | None = None,
+    ) -> tuple[bool, t.Any]:
+        """Like :meth:`loads_unsafe` but loads from a file."""
+        return self.loads_unsafe(f.read(), max_age=max_age, salt=salt)

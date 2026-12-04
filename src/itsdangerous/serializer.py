@@ -10,7 +10,56 @@ from .exc import BadPayload
 from .exc import BadSignature
 from .exc import SignatureExpired
 from .signer import _make_keys_list
+from .signer import HMACAlgorithm
 from .signer import Signer
+
+#: Separates the serializer's salt from the length-prefixed scope material
+#: when deriving the signer salt. It is namespaced so that scoped salts do
+#: not collide with salts passed directly to a signer.
+_SCOPE_SALT_MARKER = b"itsdangerous.scope|"
+
+
+def _validate_scope_part(name: str, value: t.Any) -> bytes:
+    """Validate and return an audience or purpose value."""
+    if not isinstance(value, bytes):
+        raise ValueError(f"{name} must be bytes, not {type(value).__name__}.")
+
+    if not 1 <= len(value) <= 64:
+        raise ValueError(f"{name} must be between 1 and 64 bytes long.")
+
+    return value
+
+
+class Scope(t.NamedTuple):
+    """An authenticated scope bound to a serializer by
+    :meth:`Serializer.scoped`.
+
+    The two parts are length-prefixed so that the order and boundaries are
+    unambiguous: two scopes whose parts happen to concatenate to the same
+    bytes are still different scopes.
+    """
+
+    audience: bytes
+    purpose: bytes
+
+    def material(self) -> bytes:
+        """The unambiguous byte representation of the scope."""
+        return (
+            len(self.audience).to_bytes(2, "big")
+            + self.audience
+            + len(self.purpose).to_bytes(2, "big")
+            + self.purpose
+        )
+
+    def combine_salt(self, salt: str | bytes | None) -> bytes:
+        """Derive the signer salt from the configured salt and the scope.
+
+        A per-call salt is still part of the derived salt, but it can never
+        remove or replace the scope material.
+        """
+        base = b"" if salt is None else want_bytes(salt)
+        return base + _SCOPE_SALT_MARKER + self.material()
+
 
 if t.TYPE_CHECKING:
     import typing_extensions as te
@@ -325,6 +374,10 @@ class Serializer(t.Generic[_TSerialized]):
         ] = fallback_signers
         self.serializer_kwargs: dict[str, t.Any] = serializer_kwargs or {}
 
+        #: The scope bound to this serializer, or ``None`` for an unscoped
+        #: serializer. Use :meth:`scoped` to create a scoped copy.
+        self.scope: Scope | None = None
+
     @property
     def secret_key(self) -> bytes:
         """The newest (last) entry in the :attr:`secret_keys` list. This
@@ -374,7 +427,57 @@ class Serializer(t.Generic[_TSerialized]):
         if salt is None:
             salt = self.salt
 
+        if self.scope is not None:
+            # Bind the scope into the signer's salt. The signer derives its
+            # key from this salt, so the scope is authenticated by the
+            # signature and a per-call salt cannot change the scope.
+            salt = self.scope.combine_salt(salt)
+
         return self.signer(self.secret_keys, salt=salt, **self.signer_kwargs)
+
+    def scoped(self, audience: bytes, purpose: bytes) -> te.Self:
+        """Create a copy of this serializer bound to an authenticated
+        ``audience`` and ``purpose``.
+
+        The returned object is the same concrete type as this serializer and
+        shares its signing configuration, including the secret keys, salt,
+        signer, and fallback signers. This serializer is not changed.
+
+        A token produced by the scoped copy can only be read by a serializer
+        with the same scope. Tokens from an unscoped serializer, or from a
+        serializer with a different scope, fail signature validation and
+        raise :exc:`.BadSignature` before the payload is decoded. The
+        configured :attr:`salt` remains in effect, but a ``salt`` passed to
+        an individual method call cannot change the scope.
+
+        :param audience: Between 1 and 64 bytes. Identifies who the token is
+            intended for.
+        :param purpose: Between 1 and 64 bytes. Identifies what the token is
+            intended to be used for.
+
+        :raises ValueError: If either argument is not 1 to 64 bytes, or if
+            any configured signer does not use the library's
+            :class:`.HMACAlgorithm`.
+
+        .. versionadded:: 2.3
+        """
+        audience = _validate_scope_part("audience", audience)
+        purpose = _validate_scope_part("purpose", purpose)
+        scope = Scope(audience=audience, purpose=purpose)
+
+        # The scope is only authenticated if every signer actually produces
+        # an HMAC. Check the primary signer and every fallback signer the
+        # same way they are constructed during unsigning.
+        for signer, _, _ in self._iter_unsigners_with_source():
+            if not isinstance(signer.algorithm, HMACAlgorithm):
+                raise ValueError(
+                    "scoped() requires every signer to use the library's"
+                    " HMACAlgorithm."
+                )
+
+        rv = copy.copy(self)
+        rv.scope = scope
+        return rv
 
     def iter_unsigners(self, salt: str | bytes | None = None) -> cabc.Iterator[Signer]:
         """Iterates over all signers to be tried for unsigning. Starts
@@ -398,19 +501,36 @@ class Serializer(t.Generic[_TSerialized]):
         if salt is None:
             salt = self.salt
 
+        signer_salt: str | bytes | None
+
+        if self.scope is not None:
+            # Bind the scope into the salt used by the primary and every
+            # fallback signer, so each signer authenticates the same scope.
+            signer_salt = self.scope.combine_salt(salt)
+        else:
+            signer_salt = salt
+
         yield self.make_signer(salt), None, None
 
         for signer_index, fallback in enumerate(self.fallback_signers):
+            # The serializer's salt always wins; a salt in the kwargs would
+            # otherwise collide with the explicit argument. Pass the rest
+            # through so other signer arguments are preserved.
             if isinstance(fallback, dict):
-                kwargs = fallback
+                kwargs = {k: v for k, v in fallback.items() if k != "salt"}
                 fallback = self.signer
             elif isinstance(fallback, tuple):
-                fallback, kwargs = fallback
+                fallback, fallback_kwargs = fallback
+                kwargs = {k: v for k, v in fallback_kwargs.items() if k != "salt"}
             else:
                 kwargs = self.signer_kwargs
 
             for key_index, secret_key in enumerate(self.secret_keys):
-                yield fallback(secret_key, salt=salt, **kwargs), signer_index, key_index
+                yield (
+                    fallback(secret_key, salt=signer_salt, **kwargs),
+                    signer_index,
+                    key_index,
+                )
 
     def _make_source(
         self,
@@ -654,6 +774,13 @@ class Serializer(t.Generic[_TSerialized]):
         try:
             return True, self.loads(s, salt=salt, **load_kwargs)
         except BadSignature as e:
+            if self.scope is not None and not isinstance(e, SignatureExpired):
+                # A scoped serializer never exposes a payload that did not
+                # authenticate with the scope, salt, and signature. An
+                # expired signature did authenticate, so it is handled like
+                # an unscoped timed serializer below.
+                return False, None
+
             if e.payload is None:
                 return False, None
 

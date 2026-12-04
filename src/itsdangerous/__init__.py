@@ -7,6 +7,7 @@ from .exc import BadPayload as BadPayload
 from .exc import BadSignature as BadSignature
 from .exc import BadTimeSignature as BadTimeSignature
 from .exc import SignatureExpired as SignatureExpired
+from .serializer import Scope as Scope
 from .serializer import Serializer as Serializer
 from .serializer import SignatureSource as SignatureSource
 from .signer import HMACAlgorithm as HMACAlgorithm
